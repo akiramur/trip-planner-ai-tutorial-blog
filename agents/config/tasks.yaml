@@ -1,0 +1,141 @@
+search_pois:
+  description: >
+    以下の旅行リクエストに合う実在するスポットを検索せよ: {query}
+
+    【パイプライン制約】挨拶・説明・質問は一切禁止。即座にツールを実行すること。
+
+    mapbox_search と mapbox_poi_search を使い、4〜6 件の実在スポットを探せ。
+    朝から夕方まで 1 日を通じて楽しめる多様な体験（寺社・市場・展望台・食事など）を含めること。
+
+    【日本国内スポット検索の必須ルール】
+    - q には日本語のキーワードのみ使用（例: "ラーメン" "居酒屋"）。英語キーワードは精度が大幅低下
+    - language="ja", country=["jp"], types=["poi"] の 3 点セットを必須とする
+    - poi_category と types=["poi"] を同時に渡すと 0 件になるため絶対禁止
+    - feature_type が neighborhood/locality/district/region/country の結果は除外（行政区域）
+
+    【出力形式】JSON 配列のみ。説明文・マークダウン禁止。
+    [
+      {{
+        "name": "スポット名（正式名称）",
+        "type": "place",
+        "coordinates": [経度, 緯度],
+        "address": "住所",
+        "description": "このスポットが面白い理由を 1 文で"
+      }}
+    ]
+
+  expected_output: >
+    4〜6 件の実在スポットを含む JSON 配列。マークダウン・説明文なし。
+  agent: curator
+
+plan_route:
+  description: >
+    Curator が提供したスポットリストをもとに、完全な旅程を構築せよ。
+
+    【パイプライン制約】挨拶・説明・質問は一切禁止。即座にツールを実行すること。
+
+    手順:
+    1. スポットを地理的に最適な順序に並べる（移動距離を最小化）
+    2. 全ウェイポイント（スポット1→スポット2→…→スポットN）を coordinates に渡して
+       mapbox_directions を 1 回だけ呼び出してルートを一括取得する
+       レスポンスには以下が含まれる:
+       - routeGeometry: 全体ルートの LineString
+       - legDurations: 区間ごとの所要秒数配列（legDurations[0] = スポット1→2の秒数、以降同様）
+       legDurations を使って各チャプターの移動時間を正確に計算し、schedule に反映すること。
+       各チャプターの routeGeometry は null のままで構わない（フロントエンドが自動補完する）。
+    3. 9:00 AM 始まりでスケジュールを割り当てる（1 スポット 30〜90 分 + 移動時間）
+    4. 11:30〜13:30（ランチ）または 18:00〜20:00（ディナー）に移動が重なる場合、
+       飲食店チャプターを自動挿入する
+    5. カメラ推奨値を設定する（zoom: 14〜17、pitch: 45〜75、bearing: -180〜180）
+
+    【スポット検索の使い分け】
+    - mapbox_search: 公園・通り・エリアなど面的な場所
+    - mapbox_poi_search: 建物・飲食店・施設など点的な場所
+
+    【mapboxId ルール】
+    - mapbox_poi_search の結果から得られた生の Base64 ID のみ使用
+    - "kiyomizu-dera-kyoto" など人間が読める文字列は禁止（400 Bad Request の原因）
+
+    【セルフレビュー（出力前に必ず確認）】
+    - 全スポットに実在する正式名称が使われているか（"Local Lunch Spot" 等の一般名称は禁止）
+    - mapboxId がある場合、生の Base64 文字列か
+    - ランチまたはディナーの枠が存在するか
+
+    【出力形式】JSON 配列のみ。説明文・マークダウン禁止。
+    [
+      {{
+        "id": "slug-based-id",
+        "title": "スポット名",
+        "type": "place",
+        "address": "住所",
+        "coordinates": [経度, 緯度],
+        "zoom": 16,
+        "pitch": 60,
+        "bearing": 20,
+        "schedule": "9:00 AM",
+        "routeGeometry": null
+      }}
+    ]
+
+  expected_output: >
+    ルート計算済みのチャプター配列（JSON）。マークダウン・説明文なし。
+  agent: planner
+  context:
+    - search_pois
+
+write_stories:
+  description: >
+    Planner のルートデータを、フロントエンドが描画できる完全な Trip JSON に変換せよ。
+
+    【パイプライン制約】挨拶・説明・質問は一切禁止。JSON のみ出力すること。
+
+    各チャプターに以下を付加する:
+
+    description（必須）:
+    - 映画のト書きのような没入感ある 2〜3 文
+    - 感覚的な描写（光・音・空気感・歴史的文脈）を含める
+    - food チャプター: 料理の見た目・香り・食感を中心に
+
+    lightPreset（時刻から機械的に決定）:
+    - 05:00〜08:59 → "dawn"
+    - 09:00〜15:59 → "day"
+    - 16:00〜18:59 → "dusk"
+    - 19:00〜04:59 → "night"
+
+    cameraStyle（場所の性質から選択）:
+    - "orbit"    : 城・寺院・タワー（中心を旋回）
+    - "flyover"  : 橋・川沿い・大通り（低空直線飛行）
+    - "street"   : 商店街・横丁・市場（路地這い）
+    - "panorama" : 海岸・公園・展望台（広大景色）
+    - food チャプター: "street" または "orbit" のみ
+
+    【出力形式】以下の Trip JSON のみ。マークダウン・説明文は一切禁止。
+    {{
+      "title": "旅行タイトル（印象的な一言）",
+      "description": "1〜2 文の旅行概要",
+      "chapters": [
+        {{
+          "id": "slug-id",
+          "title": "スポット名",
+          "description": "映像的な 2〜3 文の描写...",
+          "schedule": "9:00 AM",
+          "location": {{
+            "center": [経度, 緯度],
+            "zoom": 16,
+            "pitch": 60,
+            "bearing": 20
+          }},
+          "lightPreset": "day",
+          "cameraStyle": "orbit"
+        }}
+      ]
+    }}
+
+    【保持フィールド】id・location.center・zoom・pitch は Planner の値を変更禁止。
+    【routeGeometry】出力トークン節約のため全チャプターで省略すること。
+
+  expected_output: >
+    フロントエンドが直接レンダリングできる完全な Trip JSON。マークダウンなし。
+  agent: writer
+  context:
+    - plan_route
