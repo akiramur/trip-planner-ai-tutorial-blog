@@ -2,10 +2,6 @@
 
 // TripApp is the top-level client component that owns all shared state
 // and orchestrates communication between the sidebar and the map.
-//
-// Part 1: Two-screen structure
-//   - Creation screen (trip === null): form + "load sample" shortcut
-//   - Trip view (trip !== null): map + sidebar
 
 import { useState, useEffect, useRef } from "react";
 import { Trip } from "@/types/chapter";
@@ -18,6 +14,9 @@ export default function TripApp() {
   const [trip, setTrip] = useState<Trip | null>(null);
   const [activeChapterId, setActiveChapterId] = useState<string | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isCreating, setIsCreating] = useState(false);
+  const [progressMessage, setProgressMessage] = useState<string>("");
+  const [errorMessage, setErrorMessage] = useState<string>("");
   const [query, setQuery] = useState("");
 
   // We keep a ref to the interval so we can clear it reliably
@@ -50,6 +49,103 @@ export default function TripApp() {
     };
   }, [isPlaying, trip]);
 
+  // --- Trip creation ---
+  async function handleCreateTrip(e: React.FormEvent) {
+    e.preventDefault();
+    if (!query.trim()) return;
+
+    setIsCreating(true);
+    setProgressMessage("Starting up agents...");
+    setErrorMessage("");
+
+    try {
+      // Try the CrewAI multi-agent pipeline first (Curator → Planner → Writer).
+      // The API streams SSE events: log (progress), result (trip), error.
+      const res = await fetch("/api/agent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query }),
+      });
+
+      if (!res.ok || !res.body) throw new Error("Agent API error");
+
+      // Read SSE stream line by line
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let agentTrip: Trip | null = null;
+      let agentError: string | null = null;
+
+      outer: while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+
+        let eventType = "";
+        for (const line of lines) {
+          if (line.startsWith("event: ")) {
+            eventType = line.slice("event: ".length).trim();
+          } else if (line.startsWith("data: ")) {
+            try {
+              const payload = JSON.parse(line.slice("data: ".length));
+              if (eventType === "log") {
+                setProgressMessage(payload.message);
+              } else if (eventType === "result") {
+                agentTrip = payload.trip;
+                break outer;
+              } else if (eventType === "error") {
+                agentError = payload.message;
+                break outer;
+              }
+            } catch { /* ignore malformed SSE data */ }
+          }
+        }
+      }
+
+      if (agentTrip) {
+        setTrip(agentTrip);
+        setActiveChapterId(agentTrip.chapters[0]?.id ?? null);
+        setProgressMessage("");
+        setIsCreating(false);
+        return;
+      }
+
+      if (agentError) throw new Error(agentError);
+      throw new Error("No result from agent");
+
+    } catch (agentErr) {
+      console.warn("CrewAI agent unavailable, falling back to /api/trip:", agentErr);
+      setProgressMessage("Falling back to direct API...");
+
+      try {
+        // Fallback: simple single-call Claude API
+        const res = await fetch("/api/trip", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query }),
+        });
+
+        if (!res.ok) throw new Error("Trip API error");
+
+        const data: Trip = await res.json();
+        setTrip(data);
+        setActiveChapterId(data.chapters[0]?.id ?? null);
+        setProgressMessage("");
+      } catch (tripErr) {
+        console.warn("All APIs unavailable — using sample trip data.", tripErr);
+        setErrorMessage("Could not generate trip. Showing sample data.");
+        setTrip(sampleTrip);
+        setActiveChapterId(sampleTrip.chapters[0]?.id ?? null);
+        setProgressMessage("");
+      }
+    } finally {
+      setIsCreating(false);
+    }
+  }
+
   // Reset to the creation screen
   function handleReset() {
     setTrip(null);
@@ -68,32 +164,40 @@ export default function TripApp() {
             行きたい場所を入力してください。インタラクティブな旅行プランを作成します。
           </p>
 
-          {/* Part 1: form is present but submission is wired up in Part 3 */}
-          <form
-            className="flex flex-col gap-4"
-            onSubmit={(e) => {
-              e.preventDefault();
-              alert("第1回はサンプルデータのみ対応しています。\n下のボタンから東京のサンプルデータを表示してください。");
-            }}
-          >
+          <form onSubmit={handleCreateTrip} className="flex flex-col gap-4">
             <textarea
               className="w-full rounded-xl bg-gray-800 px-4 py-3 text-white placeholder-gray-500 outline-none ring-1 ring-gray-700 focus:ring-indigo-500 resize-none"
               rows={3}
               placeholder="例：京都で寺院と街歩きを楽しむ1日"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              disabled={isCreating}
             />
 
             <button
               type="submit"
-              disabled={!query.trim()}
+              disabled={isCreating || !query.trim()}
               className="rounded-xl bg-indigo-600 px-6 py-3 font-semibold text-white transition hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              旅行プランを作成
+              {isCreating ? "プランを作成中…" : "旅行プランを作成"}
             </button>
           </form>
 
-          {/* Part 1 helper: load the sample trip instantly without an API key */}
+          {/* Progress indicator */}
+          {isCreating && progressMessage && (
+            <div className="mt-6 flex items-center gap-3 text-sm text-gray-400">
+              <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-indigo-500 border-t-transparent" />
+              <span>{progressMessage}</span>
+            </div>
+          )}
+
+          {/* Error message */}
+          {errorMessage && !isCreating && (
+            <div className="mt-6 rounded-lg bg-red-900/40 px-4 py-3 text-sm text-red-300">
+              {errorMessage}
+            </div>
+          )}
+
           <button
             onClick={() => {
               setTrip(sampleTrip);

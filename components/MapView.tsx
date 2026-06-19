@@ -55,9 +55,25 @@ export default function MapView({
     map.on("load", () => {
       mapLoadedRef.current = true;
 
-      // --- Draw the route line connecting all chapter locations ---
-      // Part 1: connect chapter centers with straight lines
-      const coordinates = trip.chapters.map((c) => c.location.center);
+      // --- Build route coordinates from Directions API geometry or fall back to straight lines ---
+      // Each chapter may have a routeGeometry (GeoJSON LineString) from the Directions API.
+      // We concatenate all segments into a single LineString for the route layer.
+      const coordinates: [number, number][] = [];
+      trip.chapters.forEach((chapter, i) => {
+        const geom = chapter.routeGeometry as { type: string; coordinates: [number, number][] } | null | undefined;
+        if (geom?.type === "LineString" && geom.coordinates.length > 0) {
+          // Avoid duplicating the shared endpoint between consecutive segments
+          const segCoords = i === 0 ? geom.coordinates : geom.coordinates.slice(1);
+          coordinates.push(...segCoords);
+        } else {
+          // No route geometry: use the chapter's map center as a single point
+          if (i === 0 || !coordinates.length) {
+            coordinates.push(chapter.location.center as [number, number]);
+          } else {
+            coordinates.push(chapter.location.center as [number, number]);
+          }
+        }
+      });
 
       map.addSource("route", {
         type: "geojson",
@@ -84,6 +100,7 @@ export default function MapView({
       trip.chapters.forEach((chapter) => {
         // Create a small styled DOM element to use as a custom marker
         const el = document.createElement("div");
+        el.className = "chapter-marker";
         el.style.cssText = `
           width: 14px;
           height: 14px;
@@ -123,6 +140,31 @@ export default function MapView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // Empty deps — we only want this to run once on mount
+
+  // --- Update route + markers when trip changes (e.g. after CrewAI generation) ---
+  useEffect(() => {
+    if (!mapRef.current || !mapLoadedRef.current) return;
+    const map = mapRef.current;
+
+    // Rebuild route coordinates from Directions geometry or fall back to centers
+    const coordinates: [number, number][] = [];
+    trip.chapters.forEach((chapter, i) => {
+      const geom = chapter.routeGeometry as { type: string; coordinates: [number, number][] } | null | undefined;
+      if (geom?.type === "LineString" && geom.coordinates.length > 0) {
+        const segCoords = i === 0 ? geom.coordinates : geom.coordinates.slice(1);
+        coordinates.push(...segCoords);
+      } else {
+        coordinates.push(chapter.location.center as [number, number]);
+      }
+    });
+
+    const source = map.getSource("route") as mapboxgl.GeoJSONSource | undefined;
+    source?.setData({
+      type: "Feature",
+      geometry: { type: "LineString", coordinates },
+      properties: {},
+    });
+  }, [trip]);
 
   // --- Camera animation: fly to the active chapter ---
   useEffect(() => {
